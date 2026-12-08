@@ -1,0 +1,14 @@
+# Local runtime data is regenerated automatically on first run
+apix.db
+
+# Python cache and environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local secrets and logs
+.env
+.env.*
+!.env.example
+*.log
