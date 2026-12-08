@@ -37,6 +37,10 @@ def initialize():
         if "scenario_note" not in columns:
             db.execute("ALTER TABLE observations ADD COLUMN scenario_note TEXT DEFAULT ''")
         db.execute("CREATE INDEX IF NOT EXISTS idx_observations_date ON observations(observed_at)")
+        db.execute("CREATE TABLE IF NOT EXISTS route_weights (route_id TEXT PRIMARY KEY, weight REAL NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS dgca_reference (month TEXT NOT NULL, route_id TEXT NOT NULL, average_fare REAL NOT NULL, PRIMARY KEY(month, route_id))")
+        for route in ROUTES:
+            db.execute("INSERT OR IGNORE INTO route_weights(route_id,weight) VALUES(?,?)", (route[0], route[6] * 25))
         if db.execute("SELECT COUNT(*) FROM observations").fetchone()[0]:
             return
         # Simulated airline API dataset: 365 days × 4 routes × 4 sources × 5 booking windows.
@@ -129,6 +133,12 @@ def observations(db, route=None, source_type=None, days=30):
     return [dict(row) for row in db.execute(sql, args).fetchall()]
 
 
+def configured_weights(db):
+    stored = {row["route_id"]: float(row["weight"]) for row in db.execute("SELECT route_id,weight FROM route_weights")}
+    total = sum(stored.values()) or 1
+    return {route[0]: stored.get(route[0], 0) / total for route in ROUTES}
+
+
 def api_data(query):
     route = query.get("route", ["all"])[0]
     source = query.get("source", ["all"])[0]
@@ -137,21 +147,27 @@ def api_data(query):
     days = days if freq == "daily" else (days if freq == "weekly" else max(days, 30))
     with connect() as db:
         rows = observations(db, route, source, days)
+        weights = configured_weights(db)
     if not rows:
-        return {"observations": [], "summary": {"index": None, "average_fare": None, "quotes": 0, "change_pct": None}, "series": [], "routes": [], "mode": "simulated airline API"}
+        return {"observations": [], "summary": {"index": None, "average_fare": None, "quotes": 0, "change_pct": None}, "series": [], "routes": [], "weights": weights, "mode": "simulated airline API"}
     grouped = {}
     for row in rows:
         key = row["observed_at"][:10]
-        grouped.setdefault(key, []).append(row)
+        grouped.setdefault(key, {}).setdefault(row["route_id"], []).append(row)
     points = []
-    for day, values in grouped.items():
-        notes = [v.get("scenario_note", "") for v in values if v.get("scenario_note")]
+    for day, route_groups in grouped.items():
+        all_values = [value for values in route_groups.values() for value in values]
+        notes = [v.get("scenario_note", "") for v in all_values if v.get("scenario_note")]
         priority = ("Diwali (Deepavali) travel demand", "Dussehra travel demand", "Holi travel demand",
                     "Christmas holiday travel demand", "New Year holiday travel demand",
                     "Summer vacation travel demand", "Weekend travel demand", "Short booking lead time",
                     "Monsoon-season lower demand", "Seasonal demand and seat availability")
         dominant = next((name for name in priority if name in notes), "No scenario note")
-        points.append({"date": day, "fare": round(sum(v["total_fare"] for v in values)/len(values), 2), "quotes": len(values), "driver": dominant})
+        route_means = {rid: sum(v["total_fare"] for v in values)/len(values) for rid, values in route_groups.items()}
+        applied = {rid: weights.get(rid, 0) for rid in route_means}
+        weight_total = sum(applied.values()) or 1
+        weighted_fare = sum(route_means[rid] * applied[rid] for rid in route_means) / weight_total
+        points.append({"date": day, "fare": round(weighted_fare, 2), "quotes": len(all_values), "driver": dominant})
     points.sort(key=lambda x: x["date"])
     # Weekly/monthly controls aggregate actual stored observations by calendar bucket.
     if freq in ("weekly", "monthly"):
@@ -177,8 +193,31 @@ def api_data(query):
         route_rows = [r for r in rows if r["route_id"] == rid]
         if route_rows:
             meta = next(r for r in ROUTES if r[0] == rid)
-            route_summaries.append({"id":rid,"origin":meta[1],"destination":meta[2],"name":f"{meta[3]} – {meta[4]}","fare":round(sum(r["total_fare"] for r in route_rows)/len(route_rows)),"quotes":len(route_rows)})
-    return {"observations":rows,"summary":{"index":index,"average_fare":round(sum(all_fares)/len(all_fares)),"quotes":len(rows),"change_pct":change},"series":points,"routes":route_summaries,"updated_at":max(r["observed_at"] for r in rows),"mode":"simulated airline API"}
+            route_summaries.append({"id":rid,"origin":meta[1],"destination":meta[2],"name":f"{meta[3]} – {meta[4]}","fare":round(sum(r["total_fare"] for r in route_rows)/len(route_rows)),"quotes":len(route_rows),"weight_pct":round(weights.get(rid,0)*100,1)})
+    return {"observations":rows,"summary":{"index":index,"average_fare":round(sum(all_fares)/len(all_fares)),"quotes":len(rows),"change_pct":change},"series":points,"routes":route_summaries,"weights":weights,"updated_at":max(r["observed_at"] for r in rows),"mode":"simulated airline API"}
+
+
+def api_backtest(query):
+    route = query.get("route", [""])[0].upper()
+    if route not in {item[0] for item in ROUTES}:
+        return {"ok":False,"error":"Choose one supported route for a DGCA comparison."}
+    with connect() as db:
+        rows = observations(db, route, "all", 365)
+        reference = {row["month"]: float(row["average_fare"]) for row in db.execute("SELECT month,average_fare FROM dgca_reference WHERE route_id=?", (route,))}
+    monthly = {}
+    for row in rows:
+        month = row["observed_at"][:7]
+        monthly.setdefault(month, []).append(float(row["total_fare"]))
+    results = []
+    for month, fares in sorted(monthly.items()):
+        if month not in reference:
+            continue
+        apix_fare = sum(fares) / len(fares)
+        dgca_fare = reference[month]
+        difference = apix_fare - dgca_fare
+        results.append({"month":month,"apix_fare":round(apix_fare,2),"dgca_fare":round(dgca_fare,2),"difference":round(difference,2),"error_pct":round(abs(difference)/dgca_fare*100,2) if dgca_fare else 0})
+    mean_error = sum(row["error_pct"] for row in results) / len(results) if results else 0
+    return {"ok":True,"route":route,"rows":results,"mean_absolute_percentage_error":round(mean_error,2)}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -191,12 +230,20 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/dashboard":
             try: self.send(json.dumps(api_data(parse_qs(parsed.query))))
             except Exception as exc: self.send(json.dumps({"error":str(exc)}), 400)
+        elif parsed.path == "/api/config/weights":
+            with connect() as db:
+                weights = configured_weights(db)
+            routes = [{"id":r[0],"origin":r[1],"destination":r[2],"name":f"{r[3]} – {r[4]}","weight":round(weights[r[0]]*100,1)} for r in ROUTES]
+            self.send(json.dumps({"routes":routes,"total":100}))
+        elif parsed.path == "/api/backtest":
+            try: self.send(json.dumps(api_backtest(parse_qs(parsed.query))))
+            except Exception as exc: self.send(json.dumps({"ok":False,"error":str(exc)}), 400)
         elif parsed.path == "/api/template.csv":
             template = "route_id,source,source_type,travel_date,observed_at,total_fare,base_fare,taxes,booking_window\n"
             self.send(template, content_type="text/csv; charset=utf-8")
         elif parsed.path == "/api/health":
             with connect() as db: count = db.execute("SELECT COUNT(*) FROM observations").fetchone()[0]
-            self.send(json.dumps({"status":"ok","stored_observations":count,"data_mode":"simulated airline API"}))
+            self.send(json.dumps({"status":"ok","stored_observations":count,"data_mode":"simulated airline API","live_sources_connected":False,"scheduled_jobs_configured":False}))
         elif parsed.path in ("/", "/index.html"):
             self.send((ROOT/"index.html").read_bytes(), content_type="text/html; charset=utf-8")
         elif parsed.path == "/app.js": self.send((ROOT/"app.js").read_bytes(), content_type="text/javascript; charset=utf-8")
@@ -204,12 +251,43 @@ class Handler(BaseHTTPRequestHandler):
         else: self.send("Not found",404,"text/plain; charset=utf-8")
 
     def do_POST(self):
-        if urlparse(self.path).path != "/api/import":
+        path = urlparse(self.path).path
+        if path not in ("/api/import", "/api/config/weights", "/api/dgca/import"):
             self.send(json.dumps({"error":"Not found"}), 404); return
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if length > 2_000_000: raise ValueError("CSV is too large (limit 2 MB).")
             payload = self.rfile.read(length).decode("utf-8-sig")
+            if path == "/api/config/weights":
+                data = json.loads(payload)
+                supplied = data.get("weights", {})
+                expected = {r[0] for r in ROUTES}
+                if set(supplied) != expected: raise ValueError("Provide a weight for every supported route.")
+                weights = {key:float(value) for key,value in supplied.items()}
+                if any(value < 0 or value > 100 for value in weights.values()): raise ValueError("Each route weight must be between 0 and 100.")
+                if abs(sum(weights.values()) - 100) > 0.05: raise ValueError("Route weights must total 100%.")
+                with connect() as db:
+                    db.executemany("INSERT OR REPLACE INTO route_weights(route_id,weight) VALUES(?,?)", weights.items())
+                self.send(json.dumps({"saved":True,"weights":weights})); return
+            if path == "/api/dgca/import":
+                reader = csv.DictReader(io.StringIO(payload))
+                required = {"month","route_id","average_fare"}
+                if not reader.fieldnames or not required.issubset(set(reader.fieldnames)):
+                    raise ValueError("DGCA CSV needs month,route_id,average_fare columns.")
+                parsed = []
+                for line,row in enumerate(reader,2):
+                    month = row["month"].strip()
+                    if len(month)!=7 or month[4]!="-": raise ValueError(f"Row {line}: month must use YYYY-MM format.")
+                    date.fromisoformat(month+"-01")
+                    route_id = row["route_id"].strip().upper()
+                    if route_id not in {r[0] for r in ROUTES}: raise ValueError(f"Row {line}: unsupported route_id {route_id}.")
+                    fare = float(row["average_fare"])
+                    if fare <= 0: raise ValueError(f"Row {line}: average_fare must be positive.")
+                    parsed.append((month,route_id,fare))
+                if not parsed: raise ValueError("DGCA CSV has no reference rows.")
+                with connect() as db:
+                    db.executemany("INSERT OR REPLACE INTO dgca_reference(month,route_id,average_fare) VALUES(?,?,?)",parsed)
+                self.send(json.dumps({"imported":len(parsed)}),201); return
             reader = csv.DictReader(io.StringIO(payload))
             required = {"route_id", "source", "source_type", "travel_date", "observed_at", "total_fare", "base_fare", "taxes", "booking_window"}
             if not reader.fieldnames or not required.issubset(set(reader.fieldnames)):
